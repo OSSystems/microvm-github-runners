@@ -35,24 +35,17 @@ func (e *chTestEnv) fetchJIT(t *testing.T, vm *chVM) {
 	}
 }
 
-// restart replaces the controller: the old one is gone with its listeners,
-// as after a kill, and a new one with manifest m adopts and starts over the
-// same work dir, units and taps.
-func (e *chTestEnv) restart(t *testing.T, m guestManifest, sets ...*scaleSet) {
-	t.Helper()
+// replaceController ends the controller as a kill does, its listeners gone
+// and their socket files left, and makes the one that follows it over the
+// same work dir, units and taps, with manifest m. The new one has adopted
+// nothing yet.
+func (e *chTestEnv) replaceController(m guestManifest) {
 	old := e.pool
 	for _, vm := range old.running {
 		if ln, ok := vm.ln.(*net.UnixListener); ok {
-			// A killed process leaves its socket file behind.
 			ln.SetUnlinkOnClose(false)
 			ln.Close()
 		}
-	}
-	if sets == nil {
-		sets = []*scaleSet{e.set}
-	}
-	for _, s := range sets {
-		s.assigned, s.waiting = 0, 0
 	}
 	e.vms.mu.Lock()
 	// Every boot first stops what may be left at its address; only what the
@@ -79,10 +72,23 @@ func (e *chTestEnv) restart(t *testing.T, m guestManifest, sets ...*scaleSet) {
 		kick:     make(chan struct{}, 1),
 		running:  map[string]*chVM{},
 	}
+}
+
+// restart replaces the controller and lets the new one adopt and start with
+// sets, by default the test's scale set.
+func (e *chTestEnv) restart(t *testing.T, m guestManifest, sets ...*scaleSet) {
+	t.Helper()
+	e.replaceController(m)
+	if sets == nil {
+		sets = []*scaleSet{e.set}
+	}
 	for _, s := range sets {
+		s.assigned, s.waiting = 0, 0
 		s.backend = e.pool
 	}
-	e.pool.adopt(context.Background())
+	if err := e.pool.adopt(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	e.pool.start(context.Background(), sets)
 }
 
@@ -249,7 +255,10 @@ func TestCHRestartAdoptsVMWithoutRecord(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newCHTestEnv(t)
+			roots := filepath.Join(t.TempDir(), "roots")
 			e.desired(1)
+			// The earlier controller made no GC roots.
+			e.pool.cfg.ch.gcRootDir = roots
 			old := e.only(t)
 			damage(old)
 			other := &scaleSet{org: "other", id: 8, logger: e.set.logger, client: testRunnerClient{
@@ -266,7 +275,211 @@ func TestCHRestartAdoptsVMWithoutRecord(t *testing.T) {
 			if got := e.desired(1); got != 1 || len(e.vms.booted) != 1 {
 				t.Fatalf("runners %d, boots %d: the running job got another VM", got, len(e.vms.booted))
 			}
+			// The guest system named by init= in the VM's command line.
+			if target, err := os.Readlink(filepath.Join(roots, vm.runner)); err != nil || target != "/nix/store/system" {
+				t.Fatalf("GC root = %q, %v", target, err)
+			}
 		})
+	}
+}
+
+// A record is enough: the controller does not need the spec again.
+func TestCHRestartAdoptsVMWithoutSpec(t *testing.T) {
+	e := newCHTestEnv(t)
+	e.desired(1)
+	os.Remove(e.only(t).specPath)
+	e.restart(t, testManifest())
+	if vm := e.only(t); len(e.vms.stopped) != 0 || vm.set != e.set || vm.jitState != jitWaiting {
+		t.Fatalf("stopped %v, adopted %+v", e.vms.stopped, vm)
+	}
+}
+
+// A controller can die between the delivery of a JIT config and its record.
+// The record then says the guest still waits for it, but the guest has it
+// and reports: the watchdog must not take that VM for one that never came
+// up.
+func TestCHRestartAfterUnrecordedJITDelivery(t *testing.T) {
+	e := newCHTestEnv(t)
+	e.desired(1)
+	old := e.only(t)
+	before, err := os.ReadFile(old.recordPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.fetchJIT(t, old)
+	if err := os.WriteFile(old.recordPath, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.restart(t, testManifest())
+	vm := e.only(t)
+	if vm.jitState != jitWaiting {
+		t.Fatalf("JIT state %d, want the stale waiting state", vm.jitState)
+	}
+	controlCall(t, vsockPortSocket(vm.dir, 5001), statsRequest)
+	vm.watchedFrom = time.Now().Add(-jitTimeout - time.Second)
+	if got := e.desired(1); got != 1 || len(e.vms.stopped) != 0 || len(e.vms.booted) != 1 {
+		t.Fatalf("runners %d, stopped %v, boots %d: a reporting VM was replaced", got, e.vms.stopped, len(e.vms.booted))
+	}
+}
+
+// Units are named after addresses. Files of an earlier VM at the address of
+// a running one must not make the controller adopt the earlier runner and
+// remove the running VM's files.
+func TestCHRestartPicksTheRunningVMAtAReusedAddress(t *testing.T) {
+	e := newCHTestEnv(t)
+	e.desired(1)
+	live := e.only(t)
+	work := e.pool.cfg.ch.workDir
+	// Sorts before any real runner at .10.
+	const stale = "ci-10-00000000"
+	for _, suffix := range []string{".json", ".record.json"} {
+		raw, err := os.ReadFile(filepath.Join(work, live.runner+suffix))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		json.Unmarshal(raw, &fields)
+		fields["runner"] = stale
+		fields["startedAt"] = live.startedAt.Add(-time.Hour)
+		raw, _ = json.Marshal(fields)
+		os.WriteFile(filepath.Join(work, stale+suffix), raw, 0600)
+		os.Chtimes(filepath.Join(work, stale+suffix), time.Now(), live.startedAt.Add(-time.Hour))
+	}
+	os.Mkdir(filepath.Join(work, stale), 0700)
+	e.known[stale] = 55
+	e.restart(t, testManifest())
+	if vm := e.only(t); vm.runner != live.runner || len(e.vms.stopped) != 0 {
+		t.Fatalf("adopted %s, stopped %v", vm.runner, e.vms.stopped)
+	}
+	entries, _ := os.ReadDir(work)
+	var left []string
+	for _, entry := range entries {
+		left = append(left, entry.Name())
+	}
+	if !slices.Equal(left, []string{live.runner, live.runner + ".json", live.runner + ".record.json"}) {
+		t.Fatalf("left in work dir: %v", left)
+	}
+	if !slices.Equal(e.removed, []int64{55}) || e.net.taps["ghrunner10"] != os.Getuid() || len(e.net.deleted) != 0 {
+		t.Fatalf("runners removed %v, taps %v, deleted %v", e.removed, e.net.taps, e.net.deleted)
+	}
+}
+
+// While GitHub does not tell whose runner a VM adopted from its spec has, no
+// VM boots: the job of that VM would get a second one.
+func TestCHUnknownOwnerHoldsBootsUntilGitHubAnswers(t *testing.T) {
+	e := newCHTestEnv(t)
+	e.desired(1)
+	os.Remove(e.only(t).recordPath)
+	client := e.set.client.(testRunnerClient)
+	lookup, down := client.lookup, true
+	client.lookup = func(name string) (*scaleset.RunnerReference, error) {
+		if down {
+			return nil, errors.New("GitHub does not answer")
+		}
+		return lookup(name)
+	}
+	e.set.client = client
+	e.restart(t, testManifest())
+	vm := e.only(t)
+	if len(e.vms.stopped) != 0 || vm.set != nil || !vm.ownerUnknown {
+		t.Fatalf("stopped %v, set %v, owner unknown %v", e.vms.stopped, vm.set, vm.ownerUnknown)
+	}
+	// One job runs on the adopted VM, one waits.
+	if e.desired(2); len(e.vms.booted) != 1 || !strings.Contains(e.admissionNow(), "unknown owner") {
+		t.Fatalf("boots %d, admission %q", len(e.vms.booted), e.admissionNow())
+	}
+	down = false
+	if got := e.desired(2); got != 2 || len(e.vms.booted) != 2 || vm.set != e.set {
+		t.Fatalf("runners %d, boots %d, set %v", got, len(e.vms.booted), vm.set)
+	}
+	if r, err := readRecord(e.pool.cfg.ch.workDir, vm.runner); err != nil || r.Org != "example" {
+		t.Fatalf("record = %+v, %v", r, err)
+	}
+}
+
+// A runner that GitHub does not know any more, its job being over, does not
+// hold boots.
+func TestCHAdoptedVMUnknownToGitHubCountsForNoScaleSet(t *testing.T) {
+	e := newCHTestEnv(t)
+	e.desired(1)
+	old := e.only(t)
+	os.Remove(old.recordPath)
+	delete(e.known, old.runner)
+	e.restart(t, testManifest())
+	if vm := e.only(t); vm.set != nil || vm.ownerUnknown || len(e.vms.stopped) != 0 {
+		t.Fatalf("set %v, owner unknown %v, stopped %v", vm.set, vm.ownerUnknown, e.vms.stopped)
+	}
+	if got := e.desired(1); got != 1 || len(e.pool.running) != 2 {
+		t.Fatalf("runners %d, VMs %d", got, len(e.pool.running))
+	}
+}
+
+// An adopted VM whose size cloud-hypervisor does not tell may have grown to
+// its maximum, so nothing boots next to it until the size is known.
+func TestCHAdoptedVMOfUnknownSizeClosesAdmission(t *testing.T) {
+	e := newCHTestEnv(t)
+	e.desired(1)
+	old := e.only(t)
+	e.vms.mem[old.dir] = -1
+	e.restart(t, testManifest())
+	vm := e.only(t)
+	if vm.mem.actualBytes != vm.mem.maxBytes || !strings.Contains(e.admissionNow(), "committed") {
+		t.Fatalf("actual %d GiB, admission %q", vm.mem.actualBytes/gib, e.admissionNow())
+	}
+	e.vms.mem[old.dir] = 5 * gib
+	e.pool.controlMemory(context.Background(), time.Now())
+	if vm.mem.actualBytes != 5*gib || e.admissionNow() != "" {
+		t.Fatalf("actual %d GiB, admission %q", vm.mem.actualBytes/gib, e.admissionNow())
+	}
+}
+
+// An adopted VM keeps the control port it booted with when the flag changes.
+func TestCHAdoptedVMKeepsItsControlPort(t *testing.T) {
+	e := newCHTestEnv(t)
+	e.desired(1)
+	e.pool.cfg.ch.controlPort = 5002
+	e.restart(t, testManifest())
+	adopted := e.only(t)
+	if reply := controlCall(t, vsockPortSocket(adopted.dir, 5001), statsRequest); reply["ok"] != true {
+		t.Fatalf("stats reply on the old port = %v", reply)
+	}
+	e.desired(2)
+	for _, vm := range e.pool.running {
+		if vm != adopted {
+			if reply := controlCall(t, vsockPortSocket(vm.dir, 5002), statsRequest); reply["ok"] != true {
+				t.Fatalf("stats reply on the new port = %v", reply)
+			}
+		}
+	}
+}
+
+// A JIT delivery that ends after the VM is gone does not bring its record
+// back.
+func TestCHLateJITDeliveryDoesNotRecreateTheRecord(t *testing.T) {
+	e := newCHTestEnv(t)
+	e.desired(1)
+	vm := e.only(t)
+	path := vm.recordPath
+	_, delivered, err := vm.takeJITConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.vms.live[vm.unit] = false
+	e.desired(0)
+	delivered(true)
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) || len(e.pool.running) != 0 {
+		t.Fatalf("record after teardown: %v", err)
+	}
+}
+
+// A work dir that cannot be listed hides the VMs that run; the controller
+// must stop there and not go on to remove them.
+func TestCHAdoptFailsWithoutWorkDir(t *testing.T) {
+	e := newCHTestEnv(t)
+	e.replaceController(testManifest())
+	e.pool.cfg.ch.workDir = filepath.Join(e.pool.cfg.ch.workDir, "missing")
+	if err := e.pool.adopt(context.Background()); err == nil {
+		t.Fatal("adopt went on without the work dir")
 	}
 }
 
@@ -306,11 +519,10 @@ func TestCHAdoptedVMIsTendedBeforeRegistration(t *testing.T) {
 	}
 	e.vms.mem[first.dir] = 9 * gib
 
-	old := e.pool
-	first.ln.Close()
-	e.pool = &chPool{cfg: old.cfg, logger: old.logger, manifest: old.manifest, addrs: newAddressPool([3]byte{10, 231, 0}), account: old.account,
-		vms: e.vms, host: e.host, net: e.net, kick: make(chan struct{}, 1), running: map[string]*chVM{}}
-	e.pool.adopt(context.Background())
+	e.replaceController(testManifest())
+	if err := e.pool.adopt(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	vm := e.only(t)
 	if vm.set != nil || vm.mem.actualBytes != 9*gib {
 		t.Fatalf("set %v, actual %d GiB", vm.set, vm.mem.actualBytes/gib)
@@ -379,14 +591,19 @@ func TestCHGuestImageGCRoots(t *testing.T) {
 
 func TestReadRecordRejects(t *testing.T) {
 	dir := t.TempDir()
-	good := vmRecord{Version: 1, Runner: "ci-10-0badc0de", Org: "example", StartedAt: time.Now(), BootMemMiB: 2048, HotplugMemMiB: 4096, JITConfig: "jit"}
+	start := time.Now()
+	good := vmRecord{Version: 1, Runner: "ci-10-0badc0de", Org: "example", StartedAt: start, BootMemMiB: 2048, HotplugMemMiB: 4096, ControlPort: 5001, JITConfig: "jit"}
 	tests := map[string]func(*vmRecord){
-		"":                       func(*vmRecord) {},
-		"unknown record version": func(r *vmRecord) { r.Version = 2 },
-		"record is of runner":    func(r *vmRecord) { r.Runner = "ci-11-0badc0de" },
-		"incomplete record":      func(r *vmRecord) { r.Org = "" },
-		"guest memory sizes":     func(r *vmRecord) { r.BootMemMiB = 0 },
-		"JIT config":             func(r *vmRecord) { r.JITConfig = "" },
+		"":                             func(*vmRecord) {},
+		"unknown record version":       func(r *vmRecord) { r.Version = 2 },
+		"record is of runner":          func(r *vmRecord) { r.Runner = "ci-11-0badc0de" },
+		"without organization":         func(r *vmRecord) { r.Org = "" },
+		"without start time":           func(r *vmRecord) { r.StartedAt = time.Time{} },
+		"guest memory sizes":           func(r *vmRecord) { r.BootMemMiB = 0 },
+		"usable guest memory sizes":    func(r *vmRecord) { r.HotplugMemMiB = 1 << 40 },
+		"without control port":         func(r *vmRecord) { r.ControlPort = 0 },
+		"JIT config":                   func(r *vmRecord) { r.JITConfig = "" },
+		"completed before the VM star": func(r *vmRecord) { r.CompletedAt = start.Add(-time.Hour) },
 	}
 	for want, change := range tests {
 		r := good
