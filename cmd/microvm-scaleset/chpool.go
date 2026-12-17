@@ -64,32 +64,37 @@ const (
 
 // chVM is one cloud-hypervisor VM running one job.
 type chVM struct {
-	// org names the VM's scale set; empty while it is unknown. set is nil
-	// while that scale set has not registered, or when its organization is
-	// not configured any more. Both change under the pool lock and vm.mu.
-	org       string
-	set       *scaleSet
-	runner    string
-	unit      string
-	dir       string
-	specPath  string
-	addr      vmAddress
-	startedAt time.Time
+	// org names the VM's scale set. set is nil while that scale set has not
+	// registered, or when its organization is not configured any more.
+	// ownerUnknown marks a VM adopted from its spec until GitHub told its
+	// organization. The pool lock guards all three, and vm.mu org as well.
+	org          string
+	set          *scaleSet
+	ownerUnknown bool
+	runner       string
+	unit         string
+	dir          string
+	specPath     string
+	addr         vmAddress
+	startedAt    time.Time
 	// watchedFrom is when the watchdog began to wait for this VM's guest:
 	// its boot, or its adoption by a restarted controller.
 	watchedFrom time.Time
 	ln          net.Listener
-	// recordPath is where the VM's record lives; empty in tests without one.
-	recordPath string
-	bootMemMiB int64
-	hotplugMiB int64
-	logger     *slog.Logger
+	// controlPort is the guest vsock port of the control channel the VM
+	// booted with.
+	controlPort int
+	logger      *slog.Logger
+	// recordMu makes the writers of the record take turns.
+	recordMu sync.Mutex
 
-	mu       sync.Mutex
-	jit      string
-	jitState int
-	mem      vmMemory
-	denied   bool
+	mu sync.Mutex
+	// recordPath is where the VM's record lives; empty when it has none.
+	recordPath string
+	jit        string
+	jitState   int
+	mem        vmMemory
+	denied     bool
 	// completedAt is when GitHub reported the job done.
 	completedAt time.Time
 }
@@ -106,13 +111,15 @@ func (vm *chVM) takeJITConfig() (string, func(bool), error) {
 	vm.jitState = jitSending
 	return vm.jit, func(delivered bool) {
 		vm.mu.Lock()
-		defer vm.mu.Unlock()
 		if delivered {
 			vm.jitState = jitServed
 			vm.jit = ""
-			vm.saveRecordLocked()
 		} else {
 			vm.jitState = jitWaiting
+		}
+		vm.mu.Unlock()
+		if delivered {
+			vm.updateRecord()
 		}
 	}, nil
 }
@@ -188,24 +195,30 @@ func (vm *chVM) markDenied() bool {
 
 func (vm *chVM) markCompleted(at time.Time) {
 	vm.mu.Lock()
-	defer vm.mu.Unlock()
-	if vm.completedAt.IsZero() {
+	first := vm.completedAt.IsZero()
+	if first {
 		vm.completedAt = at
-		vm.saveRecordLocked()
+	}
+	vm.mu.Unlock()
+	if first {
+		vm.updateRecord()
 	}
 }
 
-// expired reports why a running VM should be stopped, or "": it never
-// fetched its JIT config, its guest never reported or stopped reporting, or
-// it outlived its job. An adopted VM gets the same time again to report to
-// the controller that adopted it.
+// expired reports why a running VM should be stopped, or "": its guest
+// never reported or stopped reporting, or it outlived its job. A guest
+// reports only after it fetched its JIT config, so a report also proves the
+// fetch; the recorded JIT state alone does not, because a controller can die
+// between the delivery and its record. An adopted VM gets the same time
+// again to report to the controller that adopted it.
 func (vm *chVM) expired(now time.Time) string {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 	switch {
-	case vm.jitState != jitServed && now.Sub(vm.watchedFrom) > jitTimeout:
-		return "runner did not fetch its JIT config"
 	case vm.mem.stats.ReceivedAt.IsZero() && now.Sub(vm.watchedFrom) > jitTimeout:
+		if vm.jitState != jitServed {
+			return "runner did not fetch its JIT config"
+		}
 		return "guest never reported"
 	case !vm.mem.stats.ReceivedAt.IsZero() && now.Sub(vm.mem.stats.ReceivedAt) > statsTimeout:
 		return "guest stopped reporting"
@@ -296,8 +309,20 @@ func (p *chPool) maxRunners() int { return p.addrs.size() }
 func (p *chPool) start(ctx context.Context, sets []*scaleSet) {
 	p.mu.Lock()
 	p.sets = sets
+	adopted := map[int]string{}
+	for _, vm := range p.running {
+		adopted[vm.addr.octet] = vm.runner
+		for _, s := range sets {
+			if s.org == vm.org {
+				vm.set = s
+			}
+		}
+		if vm.set == nil && !vm.ownerUnknown {
+			p.logger.Warn("adopted VM's organization is not configured; it runs to its end and counts for no scale set", "runner", vm.runner, "org", vm.org)
+		}
+	}
 	p.mu.Unlock()
-	adopted := p.bindScaleSets(ctx, sets)
+	p.resolveOwners(ctx)
 	units, err := p.vms.units(ctx, "ghr-"+p.cfg.name+"-*")
 	if err != nil {
 		p.logger.Warn("listing leftover VM units", "error", err)
@@ -490,6 +515,7 @@ func forgetRunner(ctx context.Context, sets []*scaleSet, name string) error {
 // them. Only the reconcile loop runs it.
 func (p *chPool) reconcile(ctx context.Context) {
 	p.retryForgets(ctx)
+	p.resolveOwners(ctx)
 	p.mu.Lock()
 	vms := p.snapshot()
 	p.mu.Unlock()
@@ -573,6 +599,11 @@ func (p *chPool) admission(now time.Time, h hostState, probeErr error) string {
 	if probeErr != nil {
 		return probeErr.Error()
 	}
+	for _, vm := range p.running {
+		if vm.ownerUnknown {
+			return "an adopted VM has an unknown owner"
+		}
+	}
 	hostFull := !p.deniedAt.IsZero() && now.Sub(p.deniedAt) < hostFullHold
 	vms := p.snapshot()
 	return admit(p.cfg, h, hostFull, p.manifest.vmMemory().bootBytes, pendingBytes(vms), committedBytes(vms))
@@ -586,7 +617,7 @@ func (p *chPool) reserve(s *scaleSet, now time.Time) (*chVM, bool) {
 		return nil, false
 	}
 	runner := fmt.Sprintf("%s-%d-%s", p.cfg.name, addr.octet, randomSuffix())
-	vm := p.newVM(runner, addr, s.org, now, p.manifest.BootMemMiB, p.manifest.HotplugMemMiB)
+	vm := p.newVM(runner, addr, s.org, now, p.manifest.vmMemory())
 	vm.set = s
 	p.running[runner] = vm
 	return vm, true
@@ -594,7 +625,7 @@ func (p *chPool) reserve(s *scaleSet, now time.Time) (*chVM, bool) {
 
 // newVM describes the VM of runner at addr; everything else about it comes
 // from its boot or its record.
-func (p *chPool) newVM(runner string, addr vmAddress, org string, startedAt time.Time, bootMemMiB, hotplugMiB int64) *chVM {
+func (p *chPool) newVM(runner string, addr vmAddress, org string, startedAt time.Time, mem vmMemory) *chVM {
 	return &chVM{
 		org:         org,
 		runner:      runner,
@@ -605,10 +636,9 @@ func (p *chPool) newVM(runner string, addr vmAddress, org string, startedAt time
 		addr:        addr,
 		startedAt:   startedAt,
 		watchedFrom: startedAt,
-		bootMemMiB:  bootMemMiB,
-		hotplugMiB:  hotplugMiB,
+		controlPort: p.cfg.ch.controlPort,
 		logger:      p.logger,
-		mem:         guestManifest{BootMemMiB: bootMemMiB, HotplugMemMiB: hotplugMiB}.vmMemory(),
+		mem:         mem,
 	}
 }
 
@@ -668,7 +698,7 @@ func (p *chPool) prepare(vm *chVM, spec vmSpec) error {
 	if err := p.listenControl(vm); err != nil {
 		return err
 	}
-	if err := p.addGCRoot(vm.runner); err != nil {
+	if err := p.addGCRoot(vm.runner, p.cfg.ch.guestManifest); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(spec, "", "  ")
@@ -685,7 +715,7 @@ func (p *chPool) prepare(vm *chVM, spec vmSpec) error {
 // controller left: a guest sends one request per connection and tries again,
 // so it does not see the change.
 func (p *chPool) listenControl(vm *chVM) error {
-	socket := vsockPortSocket(vm.dir, p.cfg.ch.controlPort)
+	socket := vsockPortSocket(vm.dir, vm.controlPort)
 	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -715,10 +745,11 @@ func (p *chPool) teardown(ctx context.Context, vm *chVM) error {
 	if err := os.RemoveAll(vm.dir); err != nil {
 		return err
 	}
-	for _, path := range []string{vm.specPath, vm.recordPath} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+	if err := os.Remove(vm.specPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := vm.removeRecord(); err != nil {
+		return err
 	}
 	p.removeGCRoot(vm.runner)
 	p.mu.Lock()
@@ -753,8 +784,8 @@ func (p *chPool) background(ctx context.Context) {
 	}
 }
 
-// tend runs the memory loop. It needs no scale set, so guests of adopted VMs
-// get memory again before GitHub answers.
+// tend runs the memory loop until ctx ends. It needs no scale set, so the
+// guests of adopted VMs get memory again before GitHub answers.
 func (p *chPool) tend(ctx context.Context) {
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()

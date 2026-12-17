@@ -63,6 +63,14 @@ let
       msg = "a deploy that changes microvm-scaleset must restart it, so it adopts the running VMs under the new configuration";
     }
     {
+      ok = !(controller ch).stopIfChanged;
+      msg = "microvm-scaleset must not stay down during the activation of a deploy";
+    }
+    {
+      ok = lib.elem "runner-jitconfig.service" (services.runner-stats.after or [ ]);
+      msg = "a guest must report only after it fetched its JIT config; the controller's watchdog takes a report as proof of the fetch";
+    }
+    {
       ok = (controller ch).serviceConfig.ExecStart != (controller chOtherGuest).serviceConfig.ExecStart;
       msg = "a changed guest image must change the microvm-scaleset unit";
     }

@@ -90,6 +90,9 @@ func (f *fakeVMs) memory(_ context.Context, dir string) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if m, ok := f.mem[dir]; ok {
+		if m < 0 {
+			return 0, errors.New("cloud-hypervisor does not answer")
+		}
 		return m, nil
 	}
 	return 2 * gib, nil

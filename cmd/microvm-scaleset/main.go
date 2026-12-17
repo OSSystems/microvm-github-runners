@@ -188,13 +188,14 @@ func run(ctx context.Context, logger *slog.Logger, c config) error {
 		return errors.New("no --url given")
 	}
 	var b backend
+	var chp *chPool
 	lockDir := c.jitDir
 	switch c.backend {
 	case backendQEMU:
 		b = newPool(c, logger)
 	default:
-		chp, err := newCHPool(c, logger)
-		if err != nil {
+		var err error
+		if chp, err = newCHPool(c, logger); err != nil {
 			return err
 		}
 		b = chp
@@ -219,10 +220,15 @@ func run(ctx context.Context, logger *slog.Logger, c config) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
-	// Running VMs come first: they are adopted and tended before GitHub is
-	// asked anything, so a slow or failed registration does not starve them.
-	b.adopt(ctx)
-	wg.Go(func() { b.tend(ctx) })
+	// Running cloud-hypervisor VMs come first: they are adopted and tended
+	// before GitHub is asked anything, so a slow or failed registration does
+	// not starve them. The QEMU pool recovers its slots in start.
+	if chp != nil {
+		if err := chp.adopt(ctx); err != nil {
+			return err
+		}
+		wg.Go(func() { chp.tend(ctx) })
+	}
 
 	var sets []*scaleSet
 	for _, url := range c.urls {
@@ -265,12 +271,6 @@ func run(ctx context.Context, logger *slog.Logger, c config) error {
 type backend interface {
 	// maxRunners is how many jobs a scale set may accept at once.
 	maxRunners() int
-	// adopt takes over the VMs a previous controller left running, before
-	// the scale sets register.
-	adopt(ctx context.Context)
-	// tend runs from adopt until ctx ends: what running VMs need from the
-	// controller whether or not GitHub answers.
-	tend(ctx context.Context)
 	// start takes over the scale sets after registration, before their
 	// listeners run.
 	start(ctx context.Context, sets []*scaleSet)
@@ -309,12 +309,6 @@ func (p *pool) start(ctx context.Context, sets []*scaleSet) {
 	}
 	p.logger.Info("memory policy", "ceilingGiB", c.vmMemGiB, "initialGiB", c.vmInitialMemGiB, "hostReserveGiB", c.memReserveGiB, "commitRatio", c.memCommitRatio, "poolSlots", len(p.slots), "balloonEnabled", c.balloonEnabled)
 }
-
-// adopt does nothing: start recovers the owners of the QEMU slots, which
-// needs the scale sets.
-func (p *pool) adopt(context.Context) {}
-
-func (p *pool) tend(context.Context) {}
 
 func (p *pool) background(ctx context.Context) { p.telemetryLoop(ctx) }
 

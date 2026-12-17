@@ -505,8 +505,11 @@ in
           # changes this unit and so restarts it. The VMs run in their own
           # transient units and outlive the restart; the new controller
           # adopts them, and each keeps the guest image it booted from
-          # through its GC root in --gcroot-dir.
+          # through its GC root in --gcroot-dir. No VM boots and no guest
+          # memory grows while the controller is down, so it restarts in one
+          # step after the activation, not stopped before it and started after.
           services.microvm-scaleset = {
+            stopIfChanged = false;
             serviceConfig.ExecStartPre = "${pkgs.coreutils}/bin/ln -sfn ${guestManifest} /nix/var/nix/gcroots/microvm-scaleset-guest";
             serviceConfig.ExecStart = lib.escapeShellArgs (
               [

@@ -127,25 +127,32 @@ changed, and only then. The VMs run in their own systemd units
   image it booted from, and gets memory as before.
 - New jobs do not wait for the old VMs: the next VM boots from the new guest
   image at once.
-- GitHub keeps the jobs it assigned during the restart, and the new
-  controller boots VMs for them when its session opens.
+- A job that GitHub assigned to the scale set stays assigned while the
+  controller restarts. The new controller's session reports it, and the
+  controller boots a VM for it.
 - Each VM holds a Nix GC root on its guest image in
   `/nix/var/nix/gcroots/microvm-scaleset-vms` until it is gone, so a garbage
   collection after the deploy cannot take the image of a VM that still runs.
 
 The same holds for a manual `systemctl restart microvm-scaleset` and for a
-controller that crashed. During the restart, a few seconds, no VM boots and
-no guest memory grows.
+controller that crashed. While the controller is down, no VM boots and no
+guest memory grows. A VM that fetches its runner configuration at that
+moment tries for about 5 seconds and then powers off; it has no job yet, and
+its job gets a new VM.
 
 A VM is not adopted, and is stopped, when neither its record nor its spec in
-`workDir` is usable. A change of `name` or `workDir` leaves the VMs of the
-old name or directory without a controller; change these only when the host
-is idle.
+`workDir` is usable. Change these options only when the host is idle:
+
+- `workDir`: the new controller does not find the records and stops the VMs.
+- `name`: the VMs of the old name stay without a controller.
+- `network.bridge` and `network.subnet`: running VMs keep the network they
+  booted with.
 
 The first deploy of a controller with this handover finds VMs that have no
-record. It adopts them from their spec and asks GitHub for their
-organization. A VM that booted seconds before that deploy and did not fetch
-its runner configuration yet powers off, and its job gets a new VM.
+record. It adopts them from their spec, roots their guest system and asks
+GitHub for their organization; no VM boots until GitHub answered. A VM that
+booted seconds before that deploy and did not fetch its runner configuration
+yet powers off, and its job gets a new VM.
 
 ## Legacy QEMU backend
 
