@@ -64,6 +64,16 @@ func (p *addressPool) allocate() (vmAddress, bool) {
 	return vmAddress{}, false
 }
 
+// claim marks the address of an adopted VM as used; false when it is taken
+// or outside the pool.
+func (p *addressPool) claim(a vmAddress) bool {
+	if a.octet < firstOctet || a.octet > lastOctet || p.used[a.octet] {
+		return false
+	}
+	p.used[a.octet] = true
+	return true
+}
+
 func (p *addressPool) release(a vmAddress) { delete(p.used, a.octet) }
 
 // Linux interface ioctls, from <linux/if_tun.h> and <linux/sockios.h>.

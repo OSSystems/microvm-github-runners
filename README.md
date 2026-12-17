@@ -117,20 +117,35 @@ default `10.231.0`), addresses `.10` to `.254`, and vsock CIDs 3 and up.
 sudo journalctl -u microvm-scaleset
 ```
 
-A controller restart kills every running VM, so deploys leave
-`microvm-scaleset` running: a changed guest image, controller or flag takes
-effect at its next restart. Restart it when the host is idle, or accept that
-its running jobs fail:
+A deploy never ends a running job. `nixos-rebuild switch` restarts
+`microvm-scaleset` when the guest image, the controller or one of its flags
+changed, and only then. The VMs run in their own systemd units
+(`ghr-<name>-<n>.service`) and outlive the restart:
 
-```sh
-sudo systemctl restart microvm-scaleset
-```
+- The new controller adopts every running VM from the record the old one
+  kept in `workDir`. An adopted VM keeps its address, its job and the guest
+  image it booted from, and gets memory as before.
+- New jobs do not wait for the old VMs: the next VM boots from the new guest
+  image at once.
+- GitHub keeps the jobs it assigned during the restart, and the new
+  controller boots VMs for them when its session opens.
+- Each VM holds a Nix GC root on its guest image in
+  `/nix/var/nix/gcroots/microvm-scaleset-vms` until it is gone, so a garbage
+  collection after the deploy cannot take the image of a VM that still runs.
 
-This holds for the deploy that moves a host from QEMU to cloud-hypervisor
-too: the new unit says not to restart, so the old QEMU controller keeps
-running against slots that no longer exist. Restart `microvm-scaleset` once
-after that first deploy; no cloud-hypervisor VM exists yet, so it costs
-nothing.
+The same holds for a manual `systemctl restart microvm-scaleset` and for a
+controller that crashed. During the restart, a few seconds, no VM boots and
+no guest memory grows.
+
+A VM is not adopted, and is stopped, when neither its record nor its spec in
+`workDir` is usable. A change of `name` or `workDir` leaves the VMs of the
+old name or directory without a controller; change these only when the host
+is idle.
+
+The first deploy of a controller with this handover finds VMs that have no
+record. It adopts them from their spec and asks GitHub for their
+organization. A VM that booted seconds before that deploy and did not fetch
+its runner configuration yet powers off, and its job gets a new VM.
 
 ## Legacy QEMU backend
 

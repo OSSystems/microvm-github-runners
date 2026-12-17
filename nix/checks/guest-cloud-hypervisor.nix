@@ -8,6 +8,10 @@ let
   inherit (pkgs) lib;
   inherit (flake.lib) hostConfig;
   ch = hostConfig system "cloud-hypervisor" { };
+  chOtherGuest = hostConfig system "cloud-hypervisor" {
+    guestModules = [ { environment.etc."guest-changed".text = ""; } ];
+  };
+  controller = c: c.systemd.services.microvm-scaleset;
   qemu = hostConfig system "qemu" { poolSize = 2; };
   guest = ch.services.microvm-github-runners.guestConfig;
   cfg = guest.microvm-github-runner;
@@ -55,8 +59,16 @@ let
       msg = "the guest manifest the controller starts with must be a GC root";
     }
     {
-      ok = ch.systemd.services.microvm-scaleset.restartIfChanged == false;
-      msg = "a deploy must not restart microvm-scaleset";
+      ok = (controller ch).restartIfChanged && !(controller ch).reloadIfChanged;
+      msg = "a deploy that changes microvm-scaleset must restart it, so it adopts the running VMs under the new configuration";
+    }
+    {
+      ok = (controller ch).serviceConfig.ExecStart != (controller chOtherGuest).serviceConfig.ExecStart;
+      msg = "a changed guest image must change the microvm-scaleset unit";
+    }
+    {
+      ok = lib.hasInfix "--gcroot-dir=/nix/var/nix/gcroots/" (controller ch).serviceConfig.ExecStart;
+      msg = "every VM must root the guest image it booted from";
     }
     {
       ok =
