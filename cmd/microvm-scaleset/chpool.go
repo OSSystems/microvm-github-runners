@@ -64,6 +64,10 @@ const (
 
 // chVM is one cloud-hypervisor VM running one job.
 type chVM struct {
+	// org names the VM's scale set; empty while it is unknown. set is nil
+	// while that scale set has not registered, or when its organization is
+	// not configured any more. Both change under the pool lock and vm.mu.
+	org       string
 	set       *scaleSet
 	runner    string
 	unit      string
@@ -71,7 +75,15 @@ type chVM struct {
 	specPath  string
 	addr      vmAddress
 	startedAt time.Time
-	ln        net.Listener
+	// watchedFrom is when the watchdog began to wait for this VM's guest:
+	// its boot, or its adoption by a restarted controller.
+	watchedFrom time.Time
+	ln          net.Listener
+	// recordPath is where the VM's record lives; empty in tests without one.
+	recordPath string
+	bootMemMiB int64
+	hotplugMiB int64
+	logger     *slog.Logger
 
 	mu       sync.Mutex
 	jit      string
@@ -98,6 +110,7 @@ func (vm *chVM) takeJITConfig() (string, func(bool), error) {
 		if delivered {
 			vm.jitState = jitServed
 			vm.jit = ""
+			vm.saveRecordLocked()
 		} else {
 			vm.jitState = jitWaiting
 		}
@@ -178,19 +191,21 @@ func (vm *chVM) markCompleted(at time.Time) {
 	defer vm.mu.Unlock()
 	if vm.completedAt.IsZero() {
 		vm.completedAt = at
+		vm.saveRecordLocked()
 	}
 }
 
 // expired reports why a running VM should be stopped, or "": it never
 // fetched its JIT config, its guest never reported or stopped reporting, or
-// it outlived its job.
+// it outlived its job. An adopted VM gets the same time again to report to
+// the controller that adopted it.
 func (vm *chVM) expired(now time.Time) string {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
 	switch {
-	case vm.jitState != jitServed && now.Sub(vm.startedAt) > jitTimeout:
+	case vm.jitState != jitServed && now.Sub(vm.watchedFrom) > jitTimeout:
 		return "runner did not fetch its JIT config"
-	case vm.mem.stats.ReceivedAt.IsZero() && now.Sub(vm.startedAt) > jitTimeout:
+	case vm.mem.stats.ReceivedAt.IsZero() && now.Sub(vm.watchedFrom) > jitTimeout:
 		return "guest never reported"
 	case !vm.mem.stats.ReceivedAt.IsZero() && now.Sub(vm.mem.stats.ReceivedAt) > statsTimeout:
 		return "guest stopped reporting"
@@ -273,14 +288,16 @@ func newCHPool(c config, logger *slog.Logger) (*chPool, error) {
 
 func (p *chPool) maxRunners() int { return p.addrs.size() }
 
-// start cleans up after a previous controller: a restart ends every VM it
-// ran, so leftover units, taps and directories go, and their runners are
-// removed from GitHub. Only what carries this controller's --name is
-// touched: taps by the addresses of its leftover units and directories.
+// start gives the adopted VMs their scale sets and cleans up what a previous
+// controller left behind and adopt did not take: leftover units, taps and
+// directories go, and their runners are removed from GitHub. Only what
+// carries this controller's --name is touched: taps by the addresses of its
+// leftover units and directories.
 func (p *chPool) start(ctx context.Context, sets []*scaleSet) {
 	p.mu.Lock()
 	p.sets = sets
 	p.mu.Unlock()
+	adopted := p.bindScaleSets(ctx, sets)
 	units, err := p.vms.units(ctx, "ghr-"+p.cfg.name+"-*")
 	if err != nil {
 		p.logger.Warn("listing leftover VM units", "error", err)
@@ -290,7 +307,7 @@ func (p *chPool) start(ctx context.Context, sets []*scaleSet) {
 	for _, e := range dir {
 		entries = append(entries, e.Name())
 	}
-	l := leftovers(p.cfg.name, units, entries)
+	l := leftovers(p.cfg.name, units, entries, adopted)
 	for _, unit := range l.units {
 		if err := p.vms.stop(ctx, unit); err != nil {
 			p.logger.Warn("stopping leftover VM", "unit", unit, "error", err)
@@ -308,11 +325,12 @@ func (p *chPool) start(ctx context.Context, sets []*scaleSet) {
 			p.logger.Warn("deleting leftover tap", "tap", tap, "error", err)
 		}
 	}
+	p.removeStaleGCRoots(adopted)
 	p.mu.Lock()
 	p.forgets = append(p.forgets, l.runners...)
 	p.mu.Unlock()
 	p.retryForgets(ctx)
-	p.logger.Info("cloud-hypervisor pool ready", "cpusPerVM", p.cpus, "bootMemMiB", p.manifest.BootMemMiB, "hotplugMemMiB", p.manifest.HotplugMemMiB, "addresses", p.addrs.size())
+	p.logger.Info("cloud-hypervisor pool ready", "adoptedVMs", len(adopted), "cpusPerVM", p.cpus, "bootMemMiB", p.manifest.BootMemMiB, "hotplugMemMiB", p.manifest.HotplugMemMiB, "addresses", p.addrs.size())
 }
 
 // leftover is what a previous controller with this --name left behind.
@@ -323,16 +341,21 @@ type leftover struct {
 // leftovers picks this controller's units, work-dir entries, taps and
 // runners out of what systemd and the work dir list. A VM's directory is
 // created before its tap and removed after it, so the addresses of leftover
-// units and directories name every tap a crash can have left.
-func leftovers(name string, units, entries []string) leftover {
+// units and directories name every tap a crash can have left. adopted maps
+// the address of every adopted VM to its runner: its unit, files and tap
+// stay.
+func leftovers(name string, units, entries []string, adopted map[int]string) leftover {
 	quoted := regexp.QuoteMeta(name)
 	unitPattern := regexp.MustCompile(`^ghr-` + quoted + `-([0-9]+)\.service$`)
-	entryPattern := regexp.MustCompile(`^` + quoted + `-([0-9]+)-[0-9a-f]{8}(\.json)?$`)
+	entryPattern := regexp.MustCompile(`^(` + quoted + `-([0-9]+)-[0-9a-f]{8})(\.json|\.record\.json)?$`)
 	var l leftover
 	octets := map[int]bool{}
 	for _, unit := range units {
 		if m := unitPattern.FindStringSubmatch(unit); m != nil {
 			octet, _ := strconv.Atoi(m[1])
+			if adopted[octet] != "" {
+				continue
+			}
 			octets[octet] = true
 			l.units = append(l.units, unit)
 		}
@@ -342,15 +365,18 @@ func leftovers(name string, units, entries []string) leftover {
 		if m == nil {
 			continue
 		}
-		octet, _ := strconv.Atoi(m[1])
+		octet, _ := strconv.Atoi(m[2])
+		if adopted[octet] == m[1] {
+			continue
+		}
 		octets[octet] = true
 		l.paths = append(l.paths, entry)
-		if m[2] == "" {
+		if m[3] == "" {
 			l.runners = append(l.runners, entry)
 		}
 	}
 	for octet := firstOctet; octet <= lastOctet; octet++ {
-		if octets[octet] {
+		if octets[octet] && adopted[octet] == "" {
 			l.taps = append(l.taps, vmAddress{octet: octet}.tap())
 		}
 	}
@@ -381,8 +407,9 @@ func (p *chPool) desiredRunners(_ context.Context, s *scaleSet, assigned int) in
 func (p *chPool) jobCompleted(s *scaleSet, runner string, now time.Time) {
 	p.mu.Lock()
 	vm, ok := p.running[runner]
+	ok = ok && vm.set == s
 	p.mu.Unlock()
-	if ok && vm.set == s {
+	if ok {
 		vm.markCompleted(now)
 		p.trigger()
 	}
@@ -559,18 +586,30 @@ func (p *chPool) reserve(s *scaleSet, now time.Time) (*chVM, bool) {
 		return nil, false
 	}
 	runner := fmt.Sprintf("%s-%d-%s", p.cfg.name, addr.octet, randomSuffix())
-	vm := &chVM{
-		set:       s,
-		runner:    runner,
-		unit:      vmUnit(p.cfg.name, addr),
-		dir:       filepath.Join(p.cfg.ch.workDir, runner),
-		specPath:  filepath.Join(p.cfg.ch.workDir, runner+".json"),
-		addr:      addr,
-		startedAt: now,
-		mem:       p.manifest.vmMemory(),
-	}
+	vm := p.newVM(runner, addr, s.org, now, p.manifest.BootMemMiB, p.manifest.HotplugMemMiB)
+	vm.set = s
 	p.running[runner] = vm
 	return vm, true
+}
+
+// newVM describes the VM of runner at addr; everything else about it comes
+// from its boot or its record.
+func (p *chPool) newVM(runner string, addr vmAddress, org string, startedAt time.Time, bootMemMiB, hotplugMiB int64) *chVM {
+	return &chVM{
+		org:         org,
+		runner:      runner,
+		unit:        vmUnit(p.cfg.name, addr),
+		dir:         filepath.Join(p.cfg.ch.workDir, runner),
+		specPath:    filepath.Join(p.cfg.ch.workDir, runner+".json"),
+		recordPath:  recordPath(p.cfg.ch.workDir, runner),
+		addr:        addr,
+		startedAt:   startedAt,
+		watchedFrom: startedAt,
+		bootMemMiB:  bootMemMiB,
+		hotplugMiB:  hotplugMiB,
+		logger:      p.logger,
+		mem:         guestManifest{BootMemMiB: bootMemMiB, HotplugMemMiB: hotplugMiB}.vmMemory(),
+	}
 }
 
 // boot starts a reserved VM.
@@ -598,8 +637,9 @@ func (p *chPool) boot(ctx context.Context, vm *chVM) error {
 }
 
 // prepare creates what a VM needs before its unit starts: its directory, an
-// empty disk, its tap and the control socket, all usable by the VM user, and
-// the spec its supervisor reads.
+// empty disk, its tap and the control socket, all usable by the VM user, the
+// GC root of its guest image, the spec its supervisor reads and the record a
+// restarted controller adopts it from.
 func (p *chPool) prepare(vm *chVM, spec vmSpec) error {
 	uid, gid := p.account.uid, p.account.gid
 	if err := os.Mkdir(vm.dir, 0700); err != nil {
@@ -625,23 +665,39 @@ func (p *chPool) prepare(vm *chVM, spec vmSpec) error {
 	if err := p.net.createTap(vm.addr.tap(), uid, p.cfg.ch.bridge); err != nil {
 		return err
 	}
-	socket := vsockPortSocket(vm.dir, p.cfg.ch.controlPort)
-	ln, err := net.Listen("unix", socket)
-	if err != nil {
+	if err := p.listenControl(vm); err != nil {
 		return err
 	}
-	vm.ln = ln
-	if err := os.Chown(socket, uid, gid); err != nil {
-		return err
-	}
-	if err := os.Chmod(socket, 0600); err != nil {
+	if err := p.addGCRoot(vm.runner); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(spec, "", "  ")
 	if err != nil {
 		return err
 	}
-	return atomicWrite(vm.specPath, raw, 0600)
+	if err := atomicWrite(vm.specPath, raw, 0600); err != nil {
+		return err
+	}
+	return vm.saveRecord()
+}
+
+// listenControl opens the VM's control socket, replacing the one a previous
+// controller left: a guest sends one request per connection and tries again,
+// so it does not see the change.
+func (p *chPool) listenControl(vm *chVM) error {
+	socket := vsockPortSocket(vm.dir, p.cfg.ch.controlPort)
+	if err := os.Remove(socket); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		return err
+	}
+	vm.ln = ln
+	if err := os.Chown(socket, p.account.uid, p.account.gid); err != nil {
+		return err
+	}
+	return os.Chmod(socket, 0600)
 }
 
 // teardown stops a VM and removes everything it had; the VM stays counted
@@ -659,9 +715,12 @@ func (p *chPool) teardown(ctx context.Context, vm *chVM) error {
 	if err := os.RemoveAll(vm.dir); err != nil {
 		return err
 	}
-	if err := os.Remove(vm.specPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, path := range []string{vm.specPath, vm.recordPath} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
+	p.removeGCRoot(vm.runner)
 	p.mu.Lock()
 	sets := p.sets
 	p.mu.Unlock()
@@ -670,7 +729,7 @@ func (p *chPool) teardown(ctx context.Context, vm *chVM) error {
 		p.logger.Warn("runner cleanup deferred", "runner", vm.runner, "error", forgetErr)
 	}
 	vm.mu.Lock()
-	p.logger.Info("runner finished", "runner", vm.runner, "org", vm.set.org, "lifetime", time.Since(vm.startedAt).Round(time.Second), "memoryGiB", float64(vm.mem.actualBytes)/float64(gib), "jitServed", vm.jitState == jitServed)
+	p.logger.Info("runner finished", "runner", vm.runner, "org", vm.org, "lifetime", time.Since(vm.startedAt).Round(time.Second), "memoryGiB", float64(vm.mem.actualBytes)/float64(gib), "jitServed", vm.jitState == jitServed)
 	vm.mu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -682,20 +741,21 @@ func (p *chPool) teardown(ctx context.Context, vm *chVM) error {
 	return nil
 }
 
-// background runs the reconcile loop and the memory loop.
+// background runs the reconcile loop.
 func (p *chPool) background(ctx context.Context) {
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	wg.Go(func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-p.kick:
-				p.reconcile(ctx)
-			}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-p.kick:
+			p.reconcile(ctx)
 		}
-	})
+	}
+}
+
+// tend runs the memory loop. It needs no scale set, so guests of adopted VMs
+// get memory again before GitHub answers.
+func (p *chPool) tend(ctx context.Context) {
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {

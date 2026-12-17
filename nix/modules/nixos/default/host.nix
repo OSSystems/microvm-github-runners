@@ -501,8 +501,12 @@ in
         };
 
         systemd = {
+          # A deploy that changes the guest image, the controller or a flag
+          # changes this unit and so restarts it. The VMs run in their own
+          # transient units and outlive the restart; the new controller
+          # adopts them, and each keeps the guest image it booted from
+          # through its GC root in --gcroot-dir.
           services.microvm-scaleset = {
-            restartIfChanged = false;
             serviceConfig.ExecStartPre = "${pkgs.coreutils}/bin/ln -sfn ${guestManifest} /nix/var/nix/gcroots/microvm-scaleset-guest";
             serviceConfig.ExecStart = lib.escapeShellArgs (
               [
@@ -516,6 +520,7 @@ in
                 "--bridge=${cfg.network.bridge}"
                 "--subnet=${cfg.network.subnet}"
                 "--work-dir=${cfg.workDir}"
+                "--gcroot-dir=/nix/var/nix/gcroots/microvm-scaleset-vms"
                 "--mem-reserve-percent=${toString cfg.memReservePercent}"
                 "--disk-reserve-percent=${toString cfg.diskReservePercent}"
                 "--nix-daemon-port=${toString nixDaemonPort}"

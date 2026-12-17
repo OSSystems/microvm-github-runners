@@ -23,6 +23,7 @@ type chConfig struct {
 	diskReservePercent float64
 	nixDaemonPort      int
 	controlPort        int
+	gcRootDir          string
 }
 
 // guestManifest is what the host module tells the controller about the
@@ -105,6 +106,9 @@ func (c config) validateCloudHypervisor() error {
 	}
 	if len(c.ch.bridge) > 15 || strings.ContainsAny(c.ch.bridge, "/ \t\r\n") {
 		return errors.New("invalid --bridge")
+	}
+	if c.ch.gcRootDir != "" && !filepath.IsAbs(c.ch.gcRootDir) {
+		return errors.New("--gcroot-dir must be absolute")
 	}
 	if !filepath.IsAbs(c.ch.workDir) || c.ch.vmUser == "" {
 		return errors.New("--work-dir must be absolute and --vm-user non-empty")

@@ -452,20 +452,20 @@ func TestCHWatchdogStopsStuckVMs(t *testing.T) {
 		stuck func(*chVM)
 		stop  bool
 	}{
-		{"booting within the JIT timeout", func(vm *chVM) { vm.startedAt = time.Now().Add(-jitTimeout + time.Minute) }, false},
-		{"never fetched its JIT config", func(vm *chVM) { vm.startedAt = time.Now().Add(-jitTimeout - time.Second) }, true},
+		{"booting within the JIT timeout", func(vm *chVM) { vm.watchedFrom = time.Now().Add(-jitTimeout + time.Minute) }, false},
+		{"never fetched its JIT config", func(vm *chVM) { vm.watchedFrom = time.Now().Add(-jitTimeout - time.Second) }, true},
 		{"reporting", func(vm *chVM) {
 			vm.jitState = jitServed
-			vm.startedAt = time.Now().Add(-time.Hour)
+			vm.watchedFrom = time.Now().Add(-time.Hour)
 			vm.mem.stats.ReceivedAt = time.Now().Add(-time.Second)
 		}, false},
 		{"fetched its JIT config, not reporting yet", func(vm *chVM) {
 			vm.jitState = jitServed
-			vm.startedAt = time.Now().Add(-jitTimeout + time.Minute)
+			vm.watchedFrom = time.Now().Add(-jitTimeout + time.Minute)
 		}, false},
 		{"fetched its JIT config, never reported", func(vm *chVM) {
 			vm.jitState = jitServed
-			vm.startedAt = time.Now().Add(-jitTimeout - time.Second)
+			vm.watchedFrom = time.Now().Add(-jitTimeout - time.Second)
 		}, true},
 		{"stopped reporting", func(vm *chVM) {
 			vm.jitState = jitServed
@@ -623,7 +623,7 @@ func TestCHPlugSeesBootsAdmittedDuringTheTick(t *testing.T) {
 
 func TestLeftovers(t *testing.T) {
 	l := leftovers("ci", []string{"ghr-ci-11.service", "ghr-ci-other-3.service", "ghr-cix-12.service"},
-		[]string{"ci-11-0badc0de", "ci-11-0badc0de.json", "ci-110-deadbeef", "ci-300-deadbeef", "other-12-0badc0de", "ci-notavm"})
+		[]string{"ci-11-0badc0de", "ci-11-0badc0de.json", "ci-110-deadbeef", "ci-300-deadbeef", "other-12-0badc0de", "ci-notavm"}, nil)
 	if !slices.Equal(l.units, []string{"ghr-ci-11.service"}) ||
 		!slices.Equal(l.paths, []string{"ci-11-0badc0de", "ci-11-0badc0de.json", "ci-110-deadbeef", "ci-300-deadbeef"}) ||
 		!slices.Equal(l.runners, []string{"ci-11-0badc0de", "ci-110-deadbeef", "ci-300-deadbeef"}) ||

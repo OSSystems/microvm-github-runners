@@ -79,6 +79,7 @@ func parseConfig(args []string) (config, error) {
 	f.Float64Var(&c.ch.memReserveMinGiB, "mem-reserve-min-gib", 2, "cloud-hypervisor: minimum host memory reserve, GiB")
 	f.Float64Var(&c.ch.diskReservePercent, "disk-reserve-percent", 10, "cloud-hypervisor: free space kept on --work-dir, percent")
 	f.IntVar(&c.ch.nixDaemonPort, "nix-daemon-port", 5000, "cloud-hypervisor: guest vsock port of the Nix daemon")
+	f.StringVar(&c.ch.gcRootDir, "gcroot-dir", "", "cloud-hypervisor: directory of per-VM Nix GC roots of the guest image; empty makes none")
 	f.IntVar(&c.ch.controlPort, "control-port", 5001, "cloud-hypervisor: guest vsock port of the control channel")
 	f.Func("url", "organization URL; repeat to share the pool", func(v string) error { c.urls = append(c.urls, v); return nil })
 	f.StringVar(&c.name, "name", "", "scale set name in every organization")
@@ -212,8 +213,16 @@ func run(ctx context.Context, logger *slog.Logger, c config) error {
 		return err
 	}
 
+	// The deferred calls run in reverse: cancel first, then wait.
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+
+	// Running VMs come first: they are adopted and tended before GitHub is
+	// asked anything, so a slow or failed registration does not starve them.
+	b.adopt(ctx)
+	wg.Go(func() { b.tend(ctx) })
 
 	var sets []*scaleSet
 	for _, url := range c.urls {
@@ -227,7 +236,6 @@ func run(ctx context.Context, logger *slog.Logger, c config) error {
 	}
 	b.start(ctx, sets)
 
-	var wg sync.WaitGroup
 	wg.Go(func() { b.background(ctx) })
 	for _, s := range sets {
 		wg.Go(func() {
@@ -257,10 +265,16 @@ func run(ctx context.Context, logger *slog.Logger, c config) error {
 type backend interface {
 	// maxRunners is how many jobs a scale set may accept at once.
 	maxRunners() int
+	// adopt takes over the VMs a previous controller left running, before
+	// the scale sets register.
+	adopt(ctx context.Context)
+	// tend runs from adopt until ctx ends: what running VMs need from the
+	// controller whether or not GitHub answers.
+	tend(ctx context.Context)
 	// start takes over the scale sets after registration, before their
 	// listeners run.
 	start(ctx context.Context, sets []*scaleSet)
-	// background runs until ctx ends, e.g. memory control.
+	// background runs from start until ctx ends.
 	background(ctx context.Context)
 	// desiredRunners records the jobs GitHub assigned to s, boots VMs while
 	// the host has room and returns how many runners s has.
@@ -295,6 +309,12 @@ func (p *pool) start(ctx context.Context, sets []*scaleSet) {
 	}
 	p.logger.Info("memory policy", "ceilingGiB", c.vmMemGiB, "initialGiB", c.vmInitialMemGiB, "hostReserveGiB", c.memReserveGiB, "commitRatio", c.memCommitRatio, "poolSlots", len(p.slots), "balloonEnabled", c.balloonEnabled)
 }
+
+// adopt does nothing: start recovers the owners of the QEMU slots, which
+// needs the scale sets.
+func (p *pool) adopt(context.Context) {}
+
+func (p *pool) tend(context.Context) {}
 
 func (p *pool) background(ctx context.Context) { p.telemetryLoop(ctx) }
 
